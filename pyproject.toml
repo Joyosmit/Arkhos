@@ -1,0 +1,23 @@
+[project]
+name = "arkhos"
+version = "0.1.0"
+description = "Offline quantizer and test harness for the Arkhos mini-vLLM C++17 inference engine."
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "huggingface-hub>=0.29.0",
+    "ml-dtypes>=0.5.0",
+    "numpy>=2.2.0",
+    "safetensors>=0.5.0",
+    "tokenizers>=0.21.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "httpx>=0.28.0",
+    "pytest>=8.3.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
