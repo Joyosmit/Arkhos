@@ -12,6 +12,7 @@ option(ARKHOS_BUILD_TESTS "Build C++ unit tests" ON)
 
 add_library(arkhos_core STATIC
     engine/src/mmap_file.cpp
+    engine/src/format.cpp
 )
 
 target_include_directories(arkhos_core PUBLIC
@@ -52,4 +53,10 @@ if(ARKHOS_BUILD_TESTS)
     )
     target_link_libraries(test_mmap PRIVATE arkhos_core)
     add_test(NAME test_mmap COMMAND test_mmap)
+
+    add_executable(test_format
+        engine/tests/test_format.cpp
+    )
+    target_link_libraries(test_format PRIVATE arkhos_core)
+    add_test(NAME test_format COMMAND test_format)
 endif()
