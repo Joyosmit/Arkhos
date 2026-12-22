@@ -15,6 +15,7 @@ add_library(arkhos_core STATIC
     engine/src/format.cpp
     engine/src/tokenizer.cpp
     engine/src/backend/cpu_scalar.cpp
+    engine/src/block_manager.cpp
     engine/src/sampler.cpp
     engine/src/model.cpp
 )
@@ -81,4 +82,16 @@ if(ARKHOS_BUILD_TESTS)
     )
     target_link_libraries(test_tokenizer PRIVATE arkhos_core)
     add_test(NAME test_tokenizer COMMAND test_tokenizer)
+
+    add_executable(test_block_manager
+        engine/tests/test_block_manager.cpp
+    )
+    target_link_libraries(test_block_manager PRIVATE arkhos_core)
+    add_test(NAME test_block_manager COMMAND test_block_manager)
+
+    add_executable(test_paged_attention
+        engine/tests/test_paged_attention.cpp
+    )
+    target_link_libraries(test_paged_attention PRIVATE arkhos_core)
+    add_test(NAME test_paged_attention COMMAND test_paged_attention)
 endif()

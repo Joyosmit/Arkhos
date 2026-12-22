@@ -32,6 +32,11 @@ void print_usage() {
               << "                         --top-p F            (default: 1.0)\n"
               << "                         --seed N             (default: 42)\n"
               << "                         --max-seq-len N      (default: 512)\n"
+              << "                         --kv-block-size N    (default: 16)\n"
+              << "                         --kv-cache-mb F      (default: 64.0)\n"
+              << "                         --no-prefix-cache    Disable automatic prefix caching\n"
+              << "                         --contiguous-kv      Use legacy contiguous KV cache\n"
+              << "                         --prompt2 <str>      Run a 2nd prompt reusing the KV pool\n"
               << "                         --add-bos            Prepend BOS token\n"
               << "                         --dump-tokens        Print generated token IDs to stderr\n"
               << "                         --dump-first-logits N Print first N prefill logits to stderr\n"
@@ -129,8 +134,13 @@ int run_tokenize(int argc, char** argv) {
 int run_cli(int argc, char** argv) {
     std::string model_path;
     std::string prompt;
+    std::string prompt2;
     uint32_t max_tokens = 64;
     uint32_t max_seq_len = 512;
+    uint32_t kv_block_size = 16;
+    double kv_cache_mb = 64.0;
+    bool enable_prefix_cache = true;
+    bool use_contiguous_kv = false;
     mvlm::SamplerConfig scfg;
     bool add_bos = false;
     bool dump_tokens = false;
@@ -142,10 +152,20 @@ int run_cli(int argc, char** argv) {
             model_path = argv[++i];
         } else if (a == "--prompt" && i + 1 < argc) {
             prompt = argv[++i];
+        } else if (a == "--prompt2" && i + 1 < argc) {
+            prompt2 = argv[++i];
         } else if (a == "--max-tokens" && i + 1 < argc) {
             max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (a == "--max-seq-len" && i + 1 < argc) {
             max_seq_len = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (a == "--kv-block-size" && i + 1 < argc) {
+            kv_block_size = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (a == "--kv-cache-mb" && i + 1 < argc) {
+            kv_cache_mb = std::stod(argv[++i]);
+        } else if (a == "--no-prefix-cache") {
+            enable_prefix_cache = false;
+        } else if (a == "--contiguous-kv") {
+            use_contiguous_kv = true;
         } else if (a == "--temp" && i + 1 < argc) {
             scfg.temperature = std::stof(argv[++i]);
         } else if (a == "--top-k" && i + 1 < argc) {
@@ -172,51 +192,94 @@ int run_cli(int argc, char** argv) {
         auto file = mvlm::MvlmFile::open(model_path);
         auto tok = mvlm::Tokenizer::from_mvlm(file);
         mvlm::LlamaModel model(std::move(file), mvlm::create_cpu_scalar_backend(), max_seq_len);
-        auto kv = model.create_kv_cache(max_seq_len);
-        mvlm::Sampler sampler(scfg);
 
-        auto prompt_ids = tok.encode(prompt, add_bos);
+        auto encode_prompt = [&](const std::string& p) {
+            auto ids = tok.encode(p, add_bos);
+            if (ids.empty() && tok.bos_id() >= 0) {
+                ids.push_back(tok.bos_id());
+            }
+            return ids;
+        };
+
+        auto prompt_ids = encode_prompt(prompt);
         if (prompt_ids.empty()) {
-            if (tok.bos_id() >= 0) {
-                prompt_ids.push_back(tok.bos_id());
-            } else {
-                std::cerr << "Error: prompt encoded to 0 tokens\n";
-                return 2;
-            }
+            std::cerr << "Error: prompt encoded to 0 tokens\n";
+            return 2;
         }
 
-        auto result = model.generate(
-            tok, prompt_ids, max_tokens, sampler, kv,
-            [](int32_t, const std::string& piece) {
-                std::cout << piece << std::flush;
-            },
-            dump_first_logits);
-        std::cout << "\n";
-
-        if (dump_tokens) {
-            std::cerr << "generated_ids=";
-            for (std::size_t i = 0; i < result.generated_ids.size(); ++i) {
-                if (i > 0) std::cerr << ",";
-                std::cerr << result.generated_ids[i];
+        auto emit_diagnostics = [&](const mvlm::GenerateResult& result, const std::string& tag) {
+            if (dump_tokens) {
+                std::cerr << tag << "generated_ids=";
+                for (std::size_t i = 0; i < result.generated_ids.size(); ++i) {
+                    if (i > 0) std::cerr << ",";
+                    std::cerr << result.generated_ids[i];
+                }
+                std::cerr << "\n";
             }
-            std::cerr << "\n";
-        }
-        if (!result.first_step_logits.empty()) {
-            std::cerr << "first_logits=" << std::setprecision(7);
-            for (std::size_t i = 0; i < result.first_step_logits.size(); ++i) {
-                if (i > 0) std::cerr << ",";
-                std::cerr << result.first_step_logits[i];
+            if (!result.first_step_logits.empty()) {
+                std::cerr << tag << "first_logits=" << std::setprecision(7);
+                for (std::size_t i = 0; i < result.first_step_logits.size(); ++i) {
+                    if (i > 0) std::cerr << ",";
+                    std::cerr << result.first_step_logits[i];
+                }
+                std::cerr << "\n";
             }
-            std::cerr << "\n";
+            std::cerr << std::fixed << std::setprecision(2)
+                      << "[stats" << (tag.empty() ? "" : " " + tag) << "] prompt_tokens="
+                      << result.stats.prompt_tokens
+                      << " cached_tokens=" << result.stats.cached_prompt_tokens
+                      << " gen_tokens=" << result.stats.generated_tokens
+                      << " prefill_ms=" << result.stats.prefill_ms
+                      << " prefill_tok_s=" << result.stats.prefill_tok_s
+                      << " decode_ms=" << result.stats.decode_ms
+                      << " decode_tok_s=" << result.stats.decode_tok_s << "\n";
+        };
+
+        if (use_contiguous_kv) {
+            auto kv = model.create_kv_cache(max_seq_len);
+            mvlm::Sampler sampler(scfg);
+            auto result = model.generate(
+                tok, prompt_ids, max_tokens, sampler, kv,
+                [](int32_t, const std::string& piece) { std::cout << piece << std::flush; },
+                dump_first_logits);
+            std::cout << "\n";
+            emit_diagnostics(result, "");
+            return 0;
         }
 
-        std::cerr << std::fixed << std::setprecision(2)
-                  << "[stats] prompt_tokens=" << result.stats.prompt_tokens
-                  << " gen_tokens=" << result.stats.generated_tokens
-                  << " prefill_ms=" << result.stats.prefill_ms
-                  << " prefill_tok_s=" << result.stats.prefill_tok_s
-                  << " decode_ms=" << result.stats.decode_ms
-                  << " decode_tok_s=" << result.stats.decode_tok_s << "\n";
+        auto bm = model.create_block_manager(kv_cache_mb, kv_block_size, enable_prefix_cache);
+        {
+            mvlm::BlockTable table;
+            mvlm::Sampler sampler(scfg);
+            auto result = model.generate_paged(
+                tok, prompt_ids, max_tokens, sampler, bm, table,
+                [](int32_t, const std::string& piece) { std::cout << piece << std::flush; },
+                dump_first_logits);
+            std::cout << "\n";
+            emit_diagnostics(result, "");
+            bm.free_sequence(table);
+        }
+
+        if (!prompt2.empty()) {
+            auto prompt2_ids = encode_prompt(prompt2);
+            mvlm::BlockTable table2;
+            mvlm::Sampler sampler2(scfg);
+            auto result2 = model.generate_paged(
+                tok, prompt2_ids, max_tokens, sampler2, bm, table2,
+                [](int32_t, const std::string& piece) { std::cout << piece << std::flush; },
+                dump_first_logits);
+            std::cout << "\n";
+            emit_diagnostics(result2, "p2_");
+            bm.free_sequence(table2);
+        }
+
+        auto kv_stats = bm.stats();
+        std::cerr << "[kv] total_blocks=" << kv_stats.total_blocks
+                  << " active_blocks=" << kv_stats.active_blocks
+                  << " free_blocks=" << kv_stats.free_blocks
+                  << " cached_blocks=" << kv_stats.cached_blocks
+                  << " prefix_hits=" << kv_stats.prefix_cache_hits
+                  << " prefix_misses=" << kv_stats.prefix_cache_misses << "\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "Error: " << ex.what() << "\n";

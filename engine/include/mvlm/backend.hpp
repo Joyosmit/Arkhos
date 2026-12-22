@@ -51,6 +51,18 @@ public:
                                   uint32_t num_heads, uint32_t num_kv_heads,
                                   uint32_t head_dim, uint32_t seq_len,
                                   uint32_t max_seq_len, float* scratch) const = 0;
+
+    // Single-token causal GQA attention against a paged physical KV pool:
+    // k_pool, v_pool: [num_blocks, num_layers, num_kv_heads, block_size, head_dim]
+    // block_ids: logical block -> physical block mapping (length >= ceil(seq_len / block_size))
+    virtual void attention_decode_paged(float* out, const float* q,
+                                        const float* k_pool, const float* v_pool,
+                                        const uint32_t* block_ids, uint32_t num_logical_blocks,
+                                        uint32_t block_size, std::size_t block_stride,
+                                        std::size_t layer_stride, std::size_t head_stride,
+                                        uint32_t layer, uint32_t num_heads,
+                                        uint32_t num_kv_heads, uint32_t head_dim,
+                                        uint32_t seq_len, float* scratch) const = 0;
 };
 
 std::unique_ptr<ComputeBackend> create_cpu_scalar_backend();

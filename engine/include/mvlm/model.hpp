@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mvlm/backend.hpp"
+#include "mvlm/block_manager.hpp"
 #include "mvlm/format.hpp"
 #include "mvlm/sampler.hpp"
 #include "mvlm/tokenizer.hpp"
@@ -46,6 +47,7 @@ private:
 
 struct GenerateStats {
     std::size_t prompt_tokens = 0;
+    std::size_t cached_prompt_tokens = 0;
     std::size_t generated_tokens = 0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
@@ -72,9 +74,17 @@ public:
 
     ContiguousKVCache create_kv_cache(uint32_t max_seq_len = 0) const;
 
+    BlockManager create_block_manager(double kv_cache_mb,
+                                      uint32_t block_size = 16,
+                                      bool enable_prefix_caching = true) const;
+
     // Runs a single token forward pass at position `pos`, updating `kv`, and returns logits[vocab_size].
     const std::vector<float>& forward_token(int32_t token_id, uint32_t pos,
                                             ContiguousKVCache& kv);
+
+    // Runs a single token forward pass using PagedAttention against BlockManager + BlockTable.
+    const std::vector<float>& forward_token_paged(int32_t token_id, uint32_t pos,
+                                                  BlockManager& bm, BlockTable& table);
 
     GenerateResult generate(
         const Tokenizer& tokenizer,
@@ -82,6 +92,16 @@ public:
         uint32_t max_new_tokens,
         Sampler& sampler,
         ContiguousKVCache& kv,
+        const std::function<void(int32_t, const std::string&)>& on_token = nullptr,
+        std::size_t capture_first_logits = 0);
+
+    GenerateResult generate_paged(
+        const Tokenizer& tokenizer,
+        const std::vector<int32_t>& prompt_ids,
+        uint32_t max_new_tokens,
+        Sampler& sampler,
+        BlockManager& bm,
+        BlockTable& table,
         const std::function<void(int32_t, const std::string&)>& on_token = nullptr,
         std::size_t capture_first_logits = 0);
 

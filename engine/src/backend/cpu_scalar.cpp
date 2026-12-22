@@ -215,6 +215,60 @@ public:
             }
         }
     }
+
+    void attention_decode_paged(float* out, const float* q,
+                                const float* k_pool, const float* v_pool,
+                                const uint32_t* block_ids, uint32_t num_logical_blocks,
+                                uint32_t block_size, std::size_t block_stride,
+                                std::size_t layer_stride, std::size_t head_stride,
+                                uint32_t layer, uint32_t num_heads,
+                                uint32_t num_kv_heads, uint32_t head_dim,
+                                uint32_t seq_len, float* scratch) const override {
+        const uint32_t kv_group_size = num_heads / num_kv_heads;
+        const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        const std::size_t layer_off = static_cast<std::size_t>(layer) * layer_stride;
+
+        for (uint32_t h = 0; h < num_heads; ++h) {
+            const uint32_t kv_h = h / kv_group_size;
+            const std::size_t lh_off = layer_off + static_cast<std::size_t>(kv_h) * head_stride;
+            const float* qh = q + static_cast<std::size_t>(h) * head_dim;
+
+            // 1. QK^T across physical blocks
+            uint32_t t = 0;
+            for (uint32_t lb = 0; lb < num_logical_blocks && t < seq_len; ++lb) {
+                const uint32_t pb = block_ids[lb];
+                const float* k_blk = k_pool + static_cast<std::size_t>(pb) * block_stride + lh_off;
+                const uint32_t slots = (seq_len - t) < block_size ? (seq_len - t) : block_size;
+                for (uint32_t s = 0; s < slots; ++s, ++t) {
+                    const float* kt = k_blk + static_cast<std::size_t>(s) * head_dim;
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < head_dim; ++d) {
+                        dot += qh[d] * kt[d];
+                    }
+                    scratch[t] = dot * inv_sqrt_d;
+                }
+            }
+
+            softmax(scratch, seq_len);
+
+            // 2. Weighted sum of V across physical blocks
+            float* oh = out + static_cast<std::size_t>(h) * head_dim;
+            std::memset(oh, 0, head_dim * sizeof(float));
+            t = 0;
+            for (uint32_t lb = 0; lb < num_logical_blocks && t < seq_len; ++lb) {
+                const uint32_t pb = block_ids[lb];
+                const float* v_blk = v_pool + static_cast<std::size_t>(pb) * block_stride + lh_off;
+                const uint32_t slots = (seq_len - t) < block_size ? (seq_len - t) : block_size;
+                for (uint32_t s = 0; s < slots; ++s, ++t) {
+                    const float w = scratch[t];
+                    const float* vt = v_blk + static_cast<std::size_t>(s) * head_dim;
+                    for (uint32_t d = 0; d < head_dim; ++d) {
+                        oh[d] += w * vt[d];
+                    }
+                }
+            }
+        }
+    }
 };
 
 }  // namespace
