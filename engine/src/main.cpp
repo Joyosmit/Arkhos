@@ -1,11 +1,16 @@
 #include "mvlm/backend.hpp"
+#include "mvlm/engine.hpp"
 #include "mvlm/format.hpp"
 #include "mvlm/mmap_file.hpp"
 #include "mvlm/model.hpp"
 #include "mvlm/sampler.hpp"
+#include "mvlm/server.hpp"
 #include "mvlm/tokenizer.hpp"
 
+#include <atomic>
 #include <cctype>
+#include <csignal>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -16,6 +21,14 @@
 #endif
 
 namespace {
+
+mvlm::HttpServer* g_active_server = nullptr;
+
+void handle_shutdown_signal(int) {
+    if (g_active_server != nullptr) {
+        g_active_server->stop();
+    }
+}
 
 void print_usage() {
     std::cout << "Usage: arkhos [options]\n"
@@ -42,6 +55,18 @@ void print_usage() {
               << "                         --add-bos            Prepend BOS token\n"
               << "                         --dump-tokens        Print generated token IDs to stderr\n"
               << "                         --dump-first-logits N Print first N prefill logits to stderr\n"
+              << "  --serve --model <path> [flags]\n"
+              << "                       Start OpenAI-compatible HTTP/SSE inference server:\n"
+              << "                         --host ADDR          (default: 127.0.0.1)\n"
+              << "                         --port N             (default: 8080)\n"
+              << "                         --max-num-seqs N     (default: 8)\n"
+              << "                         --max-batched-tokens N (default: 64)\n"
+              << "                         --kv-cache-mb F      (default: 64.0)\n"
+              << "                         --kv-block-size N    (default: 16)\n"
+              << "                         --max-seq-len N      (default: 512)\n"
+              << "                         --backend simd|scalar (default: simd)\n"
+              << "                         --threads N          (default: 0 auto)\n"
+              << "                         --no-prefix-cache    Disable automatic prefix caching\n"
               << "  --help               Show this help message\n";
 }
 
@@ -306,6 +331,88 @@ int run_cli(int argc, char** argv) {
     }
 }
 
+int run_serve(int argc, char** argv) {
+    std::string model_path;
+    std::string host = "127.0.0.1";
+    int port = 8080;
+    uint32_t max_seq_len = 512;
+    std::string backend_name = "simd";
+    int num_threads = 0;
+    mvlm::EngineConfig ecfg;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--model" && i + 1 < argc) {
+            model_path = argv[++i];
+        } else if (a == "--host" && i + 1 < argc) {
+            host = argv[++i];
+        } else if (a == "--port" && i + 1 < argc) {
+            port = std::stoi(argv[++i]);
+        } else if (a == "--max-seq-len" && i + 1 < argc) {
+            max_seq_len = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (a == "--kv-cache-mb" && i + 1 < argc) {
+            ecfg.kv_cache_mb = std::stod(argv[++i]);
+        } else if (a == "--kv-block-size" && i + 1 < argc) {
+            ecfg.kv_block_size = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (a == "--max-num-seqs" && i + 1 < argc) {
+            ecfg.scheduler.max_num_seqs = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (a == "--max-batched-tokens" && i + 1 < argc) {
+            ecfg.scheduler.max_num_batched_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (a == "--no-prefix-cache") {
+            ecfg.enable_prefix_caching = false;
+        } else if (a == "--backend" && i + 1 < argc) {
+            backend_name = argv[++i];
+        } else if (a == "--threads" && i + 1 < argc) {
+            num_threads = std::stoi(argv[++i]);
+        }
+    }
+
+    if (model_path.empty()) {
+        std::cerr << "Error: --serve requires --model <path>\n";
+        return 2;
+    }
+
+    try {
+        auto file = mvlm::MvlmFile::open(model_path);
+        auto tok = mvlm::Tokenizer::from_mvlm(file);
+        std::unique_ptr<mvlm::ComputeBackend> backend;
+        if (backend_name == "scalar") {
+            backend = mvlm::create_cpu_scalar_backend();
+        } else if (backend_name == "simd") {
+            backend = mvlm::create_cpu_simd_backend(num_threads);
+        } else {
+            std::cerr << "Error: unknown --backend '" << backend_name << "'\n";
+            return 2;
+        }
+        const std::string be_name = backend->name();
+        const std::string model_name = std::filesystem::path(model_path).stem().string();
+
+        mvlm::LlamaModel model(std::move(file), std::move(backend), max_seq_len);
+        mvlm::InferenceEngine engine(std::move(model), std::move(tok), ecfg);
+        engine.start();
+
+        mvlm::HttpServer server(engine, model_name);
+        g_active_server = &server;
+        std::signal(SIGINT, handle_shutdown_signal);
+        std::signal(SIGTERM, handle_shutdown_signal);
+
+        std::cerr << "[serve] model=" << model_name
+                  << " backend=" << be_name
+                  << " listen=http://" << host << ":" << port
+                  << " kv_blocks=" << engine.metrics().kv.total_blocks
+                  << " max_num_seqs=" << ecfg.scheduler.max_num_seqs << "\n"
+                  << std::flush;
+
+        bool ok = server.listen(host, port);
+        g_active_server = nullptr;
+        engine.stop();
+        return ok ? 0 : 1;
+    } catch (const std::exception& ex) {
+        std::cerr << "Error: " << ex.what() << "\n";
+        return 1;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -355,6 +462,9 @@ int main(int argc, char** argv) {
     }
     if (arg == "--cli") {
         return run_cli(argc, argv);
+    }
+    if (arg == "--serve") {
+        return run_serve(argc, argv);
     }
 
     std::cerr << "Unknown argument: " << arg << "\n";

@@ -11,6 +11,29 @@ option(ARKHOS_ENABLE_NATIVE_SIMD "Enable -march=native SIMD flags" OFF)
 option(ARKHOS_ENABLE_CUDA "Enable optional CUDA backend (Phase 6)" OFF)
 option(ARKHOS_BUILD_TESTS "Build C++ unit tests" ON)
 
+include(FetchContent)
+
+set(JSON_BuildTests OFF CACHE INTERNAL "")
+set(JSON_Install OFF CACHE INTERNAL "")
+FetchContent_Declare(
+    nlohmann_json
+    URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+
+set(HTTPLIB_COMPILE OFF CACHE INTERNAL "")
+set(HTTPLIB_INSTALL OFF CACHE INTERNAL "")
+set(HTTPLIB_USE_OPENSSL_IF_AVAILABLE OFF CACHE INTERNAL "")
+set(HTTPLIB_USE_ZLIB_IF_AVAILABLE OFF CACHE INTERNAL "")
+set(HTTPLIB_USE_BROTLI_IF_AVAILABLE OFF CACHE INTERNAL "")
+FetchContent_Declare(
+    httplib
+    URL https://github.com/yhirose/cpp-httplib/archive/refs/tags/v0.18.3.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+
+FetchContent_MakeAvailable(nlohmann_json httplib)
+
 add_library(arkhos_core STATIC
     engine/src/mmap_file.cpp
     engine/src/format.cpp
@@ -20,7 +43,20 @@ add_library(arkhos_core STATIC
     engine/src/block_manager.cpp
     engine/src/sampler.cpp
     engine/src/model.cpp
+    engine/src/scheduler.cpp
+    engine/src/engine.cpp
+    engine/src/server.cpp
 )
+
+target_link_libraries(arkhos_core PUBLIC
+    nlohmann_json::nlohmann_json
+    httplib::httplib
+)
+
+if(WIN32)
+    target_compile_definitions(arkhos_core PUBLIC _WIN32_WINNT=0x0A00)
+    target_link_libraries(arkhos_core PUBLIC ws2_32)
+endif()
 
 target_include_directories(arkhos_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/include
@@ -107,4 +143,16 @@ if(ARKHOS_BUILD_TESTS)
     )
     target_link_libraries(test_ops_simd PRIVATE arkhos_core)
     add_test(NAME test_ops_simd COMMAND test_ops_simd)
+
+    add_executable(test_scheduler
+        engine/tests/test_scheduler.cpp
+    )
+    target_link_libraries(test_scheduler PRIVATE arkhos_core)
+    add_test(NAME test_scheduler COMMAND test_scheduler)
+
+    add_executable(test_server_parsing
+        engine/tests/test_server_parsing.cpp
+    )
+    target_link_libraries(test_server_parsing PRIVATE arkhos_core)
+    add_test(NAME test_server_parsing COMMAND test_server_parsing)
 endif()
