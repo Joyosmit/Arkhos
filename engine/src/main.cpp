@@ -1,9 +1,15 @@
+#include "mvlm/backend.hpp"
 #include "mvlm/format.hpp"
 #include "mvlm/mmap_file.hpp"
+#include "mvlm/model.hpp"
+#include "mvlm/sampler.hpp"
+#include "mvlm/tokenizer.hpp"
 
 #include <cctype>
+#include <iomanip>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #ifndef ARKHOS_VERSION
 #define ARKHOS_VERSION "0.1.0"
@@ -16,6 +22,19 @@ void print_usage() {
               << "  --version            Print Arkhos version and C++ standard\n"
               << "  --smoke-mmap <path>  Memory-map <path> and print size & magic header\n"
               << "  --inspect <model>    Validate and print metadata of an .mvlm model file\n"
+              << "  --tokenize --model <path> --text <str> [--add-bos]\n"
+              << "                       Encode & decode text using embedded MTOK tokenizer\n"
+              << "  --cli --model <path> --prompt <str> [flags]\n"
+              << "                       Run single-request text generation:\n"
+              << "                         --max-tokens N       (default: 64)\n"
+              << "                         --temp F             (default: 0.0 greedy)\n"
+              << "                         --top-k N            (default: 0)\n"
+              << "                         --top-p F            (default: 1.0)\n"
+              << "                         --seed N             (default: 42)\n"
+              << "                         --max-seq-len N      (default: 512)\n"
+              << "                         --add-bos            Prepend BOS token\n"
+              << "                         --dump-tokens        Print generated token IDs to stderr\n"
+              << "                         --dump-first-logits N Print first N prefill logits to stderr\n"
               << "  --help               Show this help message\n";
 }
 
@@ -71,6 +90,140 @@ int run_inspect(const std::string& path) {
     }
 }
 
+int run_tokenize(int argc, char** argv) {
+    std::string model_path;
+    std::string text;
+    bool add_bos = false;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--model" && i + 1 < argc) {
+            model_path = argv[++i];
+        } else if (a == "--text" && i + 1 < argc) {
+            text = argv[++i];
+        } else if (a == "--add-bos") {
+            add_bos = true;
+        }
+    }
+    if (model_path.empty()) {
+        std::cerr << "Error: --tokenize requires --model <path>\n";
+        return 2;
+    }
+    try {
+        auto file = mvlm::MvlmFile::open(model_path);
+        auto tok = mvlm::Tokenizer::from_mvlm(file);
+        auto ids = tok.encode(text, add_bos);
+        std::cout << "ids=";
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (i > 0) std::cout << ",";
+            std::cout << ids[i];
+        }
+        std::cout << "\ndecoded=" << tok.decode(ids) << "\n";
+        return 0;
+    } catch (const std::exception& ex) {
+        std::cerr << "Error: " << ex.what() << "\n";
+        return 1;
+    }
+}
+
+int run_cli(int argc, char** argv) {
+    std::string model_path;
+    std::string prompt;
+    uint32_t max_tokens = 64;
+    uint32_t max_seq_len = 512;
+    mvlm::SamplerConfig scfg;
+    bool add_bos = false;
+    bool dump_tokens = false;
+    std::size_t dump_first_logits = 0;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--model" && i + 1 < argc) {
+            model_path = argv[++i];
+        } else if (a == "--prompt" && i + 1 < argc) {
+            prompt = argv[++i];
+        } else if (a == "--max-tokens" && i + 1 < argc) {
+            max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (a == "--max-seq-len" && i + 1 < argc) {
+            max_seq_len = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (a == "--temp" && i + 1 < argc) {
+            scfg.temperature = std::stof(argv[++i]);
+        } else if (a == "--top-k" && i + 1 < argc) {
+            scfg.top_k = std::stoi(argv[++i]);
+        } else if (a == "--top-p" && i + 1 < argc) {
+            scfg.top_p = std::stof(argv[++i]);
+        } else if (a == "--seed" && i + 1 < argc) {
+            scfg.seed = std::stoull(argv[++i]);
+        } else if (a == "--add-bos") {
+            add_bos = true;
+        } else if (a == "--dump-tokens") {
+            dump_tokens = true;
+        } else if (a == "--dump-first-logits" && i + 1 < argc) {
+            dump_first_logits = static_cast<std::size_t>(std::stoull(argv[++i]));
+        }
+    }
+
+    if (model_path.empty()) {
+        std::cerr << "Error: --cli requires --model <path>\n";
+        return 2;
+    }
+
+    try {
+        auto file = mvlm::MvlmFile::open(model_path);
+        auto tok = mvlm::Tokenizer::from_mvlm(file);
+        mvlm::LlamaModel model(std::move(file), mvlm::create_cpu_scalar_backend(), max_seq_len);
+        auto kv = model.create_kv_cache(max_seq_len);
+        mvlm::Sampler sampler(scfg);
+
+        auto prompt_ids = tok.encode(prompt, add_bos);
+        if (prompt_ids.empty()) {
+            if (tok.bos_id() >= 0) {
+                prompt_ids.push_back(tok.bos_id());
+            } else {
+                std::cerr << "Error: prompt encoded to 0 tokens\n";
+                return 2;
+            }
+        }
+
+        auto result = model.generate(
+            tok, prompt_ids, max_tokens, sampler, kv,
+            [](int32_t, const std::string& piece) {
+                std::cout << piece << std::flush;
+            },
+            dump_first_logits);
+        std::cout << "\n";
+
+        if (dump_tokens) {
+            std::cerr << "generated_ids=";
+            for (std::size_t i = 0; i < result.generated_ids.size(); ++i) {
+                if (i > 0) std::cerr << ",";
+                std::cerr << result.generated_ids[i];
+            }
+            std::cerr << "\n";
+        }
+        if (!result.first_step_logits.empty()) {
+            std::cerr << "first_logits=" << std::setprecision(7);
+            for (std::size_t i = 0; i < result.first_step_logits.size(); ++i) {
+                if (i > 0) std::cerr << ",";
+                std::cerr << result.first_step_logits[i];
+            }
+            std::cerr << "\n";
+        }
+
+        std::cerr << std::fixed << std::setprecision(2)
+                  << "[stats] prompt_tokens=" << result.stats.prompt_tokens
+                  << " gen_tokens=" << result.stats.generated_tokens
+                  << " prefill_ms=" << result.stats.prefill_ms
+                  << " prefill_tok_s=" << result.stats.prefill_tok_s
+                  << " decode_ms=" << result.stats.decode_ms
+                  << " decode_tok_s=" << result.stats.decode_tok_s << "\n";
+        return 0;
+    } catch (const std::exception& ex) {
+        std::cerr << "Error: " << ex.what() << "\n";
+        return 1;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -114,6 +267,12 @@ int main(int argc, char** argv) {
             return 2;
         }
         return run_inspect(argv[2]);
+    }
+    if (arg == "--tokenize") {
+        return run_tokenize(argc, argv);
+    }
+    if (arg == "--cli") {
+        return run_cli(argc, argv);
     }
 
     std::cerr << "Unknown argument: " << arg << "\n";

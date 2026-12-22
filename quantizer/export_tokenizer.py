@@ -11,6 +11,8 @@ from typing import Any
 from quantizer.format_spec import (
     MTOK_MAGIC,
     MTOK_VERSION,
+    TOK_FLAG_BYTE_LEVEL_REGEX,
+    TOK_FLAG_SPLIT_DIGITS,
     TOK_HEADER_SIZE,
     TOK_HEADER_STRUCT,
     TOK_MERGE_STRUCT,
@@ -40,6 +42,17 @@ def _detect_tokenizer_type(tok_json: dict[str, Any]) -> int:
     if "Metaspace" in text:
         return TOK_TYPE_SENTENCEPIECE_BPE
     return TOK_TYPE_BYTE_LEVEL_BPE
+
+
+def _detect_tokenizer_flags(tok_json: dict[str, Any]) -> int:
+    flags = 0
+    pre = tok_json.get("pre_tokenizer") or {}
+    pre_str = json.dumps(pre)
+    if '"individual_digits": true' in pre_str:
+        flags |= TOK_FLAG_SPLIT_DIGITS
+    if '"use_regex": true' in pre_str:
+        flags |= TOK_FLAG_BYTE_LEVEL_REGEX
+    return flags
 
 
 def _resolve_special_id(val: Any) -> tuple[int, int]:
@@ -124,7 +137,7 @@ def load_hf_tokenizer(model_dir: Path) -> CompactTokenizer:
         eos_id=eos_id,
         pad_id=pad_id,
         eot_id=eot_id,
-        flags=0,
+        flags=_detect_tokenizer_flags(tok_json),
     )
 
 

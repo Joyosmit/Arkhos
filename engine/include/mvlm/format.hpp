@@ -33,6 +33,9 @@ enum class TokenizerType : uint32_t {
     SENTENCEPIECE_BPE = 1,
 };
 
+constexpr uint32_t kTokFlagSplitDigits = 1u << 0;
+constexpr uint32_t kTokFlagByteLevelRegex = 1u << 1;
+
 struct MvlmHeader {
     char magic[4];
     uint32_t version;

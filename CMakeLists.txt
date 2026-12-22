@@ -13,6 +13,10 @@ option(ARKHOS_BUILD_TESTS "Build C++ unit tests" ON)
 add_library(arkhos_core STATIC
     engine/src/mmap_file.cpp
     engine/src/format.cpp
+    engine/src/tokenizer.cpp
+    engine/src/backend/cpu_scalar.cpp
+    engine/src/sampler.cpp
+    engine/src/model.cpp
 )
 
 target_include_directories(arkhos_core PUBLIC
@@ -59,4 +63,22 @@ if(ARKHOS_BUILD_TESTS)
     )
     target_link_libraries(test_format PRIVATE arkhos_core)
     add_test(NAME test_format COMMAND test_format)
+
+    add_executable(test_ops_scalar
+        engine/tests/test_ops_scalar.cpp
+    )
+    target_link_libraries(test_ops_scalar PRIVATE arkhos_core)
+    add_test(NAME test_ops_scalar COMMAND test_ops_scalar)
+
+    add_executable(test_sampler
+        engine/tests/test_sampler.cpp
+    )
+    target_link_libraries(test_sampler PRIVATE arkhos_core)
+    add_test(NAME test_sampler COMMAND test_sampler)
+
+    add_executable(test_tokenizer
+        engine/tests/test_tokenizer.cpp
+    )
+    target_link_libraries(test_tokenizer PRIVATE arkhos_core)
+    add_test(NAME test_tokenizer COMMAND test_tokenizer)
 endif()
