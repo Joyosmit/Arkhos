@@ -18,6 +18,7 @@ from quantizer.export_tokenizer import export_tokenizer_blob
 from quantizer.format_spec import (
     DEFAULT_BLOCK_SIZE,
     DTYPE_FP32,
+    DTYPE_Q4_0,
     DTYPE_Q8_0,
     FLAG_HAS_QKV_BIAS,
     FLAG_TIE_WORD_EMBEDDINGS,
@@ -77,6 +78,53 @@ def dequantize_q8_0(
     packed_dtype = np.dtype([("scale", "<f4"), ("quants", "i1", (block_size,))])
     packed = np.frombuffer(raw, dtype=packed_dtype)
     values = packed["quants"].astype(np.float32) * packed["scale"][:, None]
+    return values.ravel()[:num_elements].copy()
+
+
+def quantize_q4_0(tensor: np.ndarray, block_size: int = DEFAULT_BLOCK_SIZE) -> bytes:
+    """Symmetric per-block INT4 quantization (float32 scale + 16 packed bytes per 32 weights).
+
+    Uses split-half nibble packing for fast AVX2 unpacking:
+      low nibble  (byte[j] & 0x0F) -> element j      (j in 0..15)
+      high nibble (byte[j] >> 4)   -> element j + 16 (j in 0..15)
+    Each stored nibble is unsigned in [0, 15] representing signed value (nibble - 8) in [-8, 7].
+    """
+    half = block_size // 2
+    flat = np.ascontiguousarray(tensor, dtype=np.float32).ravel()
+    num_elements = flat.size
+    rem = num_elements % block_size
+    if rem != 0:
+        flat = np.pad(flat, (0, block_size - rem), mode="constant", constant_values=0.0)
+
+    blocks = flat.reshape(-1, block_size)
+    max_abs = np.max(np.abs(blocks), axis=1)
+    scales = (max_abs / 7.0).astype(np.float32)
+    safe_scales = np.where(scales > 0.0, scales, 1.0)
+    inv_scales = np.where(scales > 0.0, 1.0 / safe_scales, 0.0).astype(np.float32)
+
+    q_signed = np.clip(np.rint(blocks * inv_scales[:, None]), -8, 7).astype(np.int16)
+    q_unsigned = (q_signed + 8).astype(np.uint8)  # [0, 15]
+    packed_bytes = (q_unsigned[:, :half] | (q_unsigned[:, half:] << np.uint8(4))).astype(np.uint8)
+
+    packed_dtype = np.dtype([("scale", "<f4"), ("quants", "u1", (half,))])
+    packed = np.empty(blocks.shape[0], dtype=packed_dtype)
+    packed["scale"] = scales
+    packed["quants"] = packed_bytes
+    return packed.tobytes()
+
+
+def dequantize_q4_0(
+    raw: bytes, num_elements: int, block_size: int = DEFAULT_BLOCK_SIZE
+) -> np.ndarray:
+    """Dequantize Q4_0 bytes back to a 1D float32 array of length num_elements."""
+    half = block_size // 2
+    packed_dtype = np.dtype([("scale", "<f4"), ("quants", "u1", (half,))])
+    packed = np.frombuffer(raw, dtype=packed_dtype)
+    q_bytes = packed["quants"]
+    lo = (q_bytes & np.uint8(0x0F)).astype(np.int16) - 8
+    hi = ((q_bytes >> np.uint8(4)) & np.uint8(0x0F)).astype(np.int16) - 8
+    q_signed = np.concatenate([lo, hi], axis=1).astype(np.float32)
+    values = q_signed * packed["scale"][:, None]
     return values.ravel()[:num_elements].copy()
 
 
@@ -166,8 +214,8 @@ def quantize_model(
 ) -> dict:
     """Stream-quantize a HuggingFace Llama-family checkpoint into a single .mvlm file."""
     quant = quant.lower()
-    if quant not in ("q8_0", "fp32"):
-        raise ValueError(f"Unsupported quant mode for Phase 1: {quant!r} (expected 'q8_0' or 'fp32')")
+    if quant not in ("q8_0", "q4_0", "fp32"):
+        raise ValueError(f"Unsupported quant mode: {quant!r} (expected 'q8_0', 'q4_0', or 'fp32')")
 
     cfg_path = model_dir / "config.json"
     if not cfg_path.exists():
@@ -202,7 +250,7 @@ def quantize_model(
     rms_norm_eps = float(cfg.get("rms_norm_eps", 1e-5))
     max_seq_len = int(cfg.get("max_position_embeddings", 2048))
 
-    quant_type_id = DTYPE_Q8_0 if quant == "q8_0" else DTYPE_FP32
+    quant_type_id = {"fp32": DTYPE_FP32, "q8_0": DTYPE_Q8_0, "q4_0": DTYPE_Q4_0}[quant]
 
     header = MvlmHeader(
         vocab_size=int(cfg["vocab_size"]),
@@ -238,8 +286,12 @@ def quantize_model(
                 out.write(b"\x00" * (aligned - cur))
 
             if _should_quantize_tensor(name, shape, quant):
-                blob = quantize_q8_0(f32, block_size=block_size)
-                dtype_id = DTYPE_Q8_0
+                if quant == "q4_0":
+                    blob = quantize_q4_0(f32, block_size=block_size)
+                    dtype_id = DTYPE_Q4_0
+                else:
+                    blob = quantize_q8_0(f32, block_size=block_size)
+                    dtype_id = DTYPE_Q8_0
             else:
                 blob = np.ascontiguousarray(f32, dtype=np.float32).tobytes()
                 dtype_id = DTYPE_FP32
@@ -300,7 +352,7 @@ def main() -> None:
     )
     parser.add_argument("--model-dir", type=Path, required=True, help="HF checkpoint directory")
     parser.add_argument("--output", type=Path, required=True, help="Output .mvlm file path")
-    parser.add_argument("--quant", choices=["q8_0", "fp32"], default="q8_0")
+    parser.add_argument("--quant", choices=["q8_0", "q4_0", "fp32"], default="q8_0")
     parser.add_argument("--block-size", type=int, default=DEFAULT_BLOCK_SIZE)
     args = parser.parse_args()
 

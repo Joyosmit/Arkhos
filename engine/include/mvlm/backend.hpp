@@ -66,5 +66,6 @@ public:
 };
 
 std::unique_ptr<ComputeBackend> create_cpu_scalar_backend();
+std::unique_ptr<ComputeBackend> create_cpu_simd_backend(int num_threads = 0);
 
 }  // namespace mvlm

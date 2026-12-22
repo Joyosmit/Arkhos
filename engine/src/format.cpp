@@ -33,6 +33,28 @@ void dequantize_q8_0(const BlockQ8_0* blocks, float* out, std::size_t num_elemen
     }
 }
 
+void dequantize_q4_0(const BlockQ4_0* blocks, float* out, std::size_t num_elements) noexcept {
+    constexpr std::size_t kHalf = kDefaultBlockSize / 2;
+    std::size_t idx = 0;
+    std::size_t block_idx = 0;
+    while (idx < num_elements) {
+        const BlockQ4_0& blk = blocks[block_idx++];
+        const float scale = blk.scale;
+        const std::size_t remaining = num_elements - idx;
+        const std::size_t count = remaining < kDefaultBlockSize ? remaining : kDefaultBlockSize;
+        for (std::size_t j = 0; j < count; ++j) {
+            int q = 0;
+            if (j < kHalf) {
+                q = static_cast<int>(blk.quants[j] & 0x0Fu) - 8;
+            } else {
+                q = static_cast<int>((blk.quants[j - kHalf] >> 4) & 0x0Fu) - 8;
+            }
+            out[idx + j] = static_cast<float>(q) * scale;
+        }
+        idx += count;
+    }
+}
+
 MvlmFile MvlmFile::open(const std::string& path) {
     MvlmFile file;
     file.mmap_ = MmapFile::open(path);

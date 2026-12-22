@@ -36,6 +36,8 @@ void print_usage() {
               << "                         --kv-cache-mb F      (default: 64.0)\n"
               << "                         --no-prefix-cache    Disable automatic prefix caching\n"
               << "                         --contiguous-kv      Use legacy contiguous KV cache\n"
+              << "                         --backend simd|scalar (default: simd)\n"
+              << "                         --threads N          OpenMP thread count (default: 0 auto)\n"
               << "                         --prompt2 <str>      Run a 2nd prompt reusing the KV pool\n"
               << "                         --add-bos            Prepend BOS token\n"
               << "                         --dump-tokens        Print generated token IDs to stderr\n"
@@ -141,6 +143,8 @@ int run_cli(int argc, char** argv) {
     double kv_cache_mb = 64.0;
     bool enable_prefix_cache = true;
     bool use_contiguous_kv = false;
+    std::string backend_name = "simd";
+    int num_threads = 0;
     mvlm::SamplerConfig scfg;
     bool add_bos = false;
     bool dump_tokens = false;
@@ -166,6 +170,10 @@ int run_cli(int argc, char** argv) {
             enable_prefix_cache = false;
         } else if (a == "--contiguous-kv") {
             use_contiguous_kv = true;
+        } else if (a == "--backend" && i + 1 < argc) {
+            backend_name = argv[++i];
+        } else if (a == "--threads" && i + 1 < argc) {
+            num_threads = std::stoi(argv[++i]);
         } else if (a == "--temp" && i + 1 < argc) {
             scfg.temperature = std::stof(argv[++i]);
         } else if (a == "--top-k" && i + 1 < argc) {
@@ -191,7 +199,17 @@ int run_cli(int argc, char** argv) {
     try {
         auto file = mvlm::MvlmFile::open(model_path);
         auto tok = mvlm::Tokenizer::from_mvlm(file);
-        mvlm::LlamaModel model(std::move(file), mvlm::create_cpu_scalar_backend(), max_seq_len);
+        std::unique_ptr<mvlm::ComputeBackend> backend;
+        if (backend_name == "scalar") {
+            backend = mvlm::create_cpu_scalar_backend();
+        } else if (backend_name == "simd") {
+            backend = mvlm::create_cpu_simd_backend(num_threads);
+        } else {
+            std::cerr << "Error: unknown --backend '" << backend_name << "' (expected simd or scalar)\n";
+            return 2;
+        }
+        const std::string resolved_backend = backend->name();
+        mvlm::LlamaModel model(std::move(file), std::move(backend), max_seq_len);
 
         auto encode_prompt = [&](const std::string& p) {
             auto ids = tok.encode(p, add_bos);
@@ -225,8 +243,9 @@ int run_cli(int argc, char** argv) {
                 std::cerr << "\n";
             }
             std::cerr << std::fixed << std::setprecision(2)
-                      << "[stats" << (tag.empty() ? "" : " " + tag) << "] prompt_tokens="
-                      << result.stats.prompt_tokens
+                      << "[stats" << (tag.empty() ? "" : " " + tag) << "] backend="
+                      << resolved_backend
+                      << " prompt_tokens=" << result.stats.prompt_tokens
                       << " cached_tokens=" << result.stats.cached_prompt_tokens
                       << " gen_tokens=" << result.stats.generated_tokens
                       << " prefill_ms=" << result.stats.prefill_ms

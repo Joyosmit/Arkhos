@@ -81,6 +81,48 @@ public:
             return;
         }
 
+        if (w.dtype == DType::Q4_0) {
+            constexpr std::size_t kHalf = kDefaultBlockSize / 2;
+            const BlockQ4_0* blocks = reinterpret_cast<const BlockQ4_0*>(w.data);
+            if (cols % kDefaultBlockSize == 0) {
+                const std::size_t blocks_per_row = cols / kDefaultBlockSize;
+                for (std::size_t r = 0; r < rows; ++r) {
+                    const BlockQ4_0* row_blocks = blocks + r * blocks_per_row;
+                    float sum = 0.0f;
+                    for (std::size_t b = 0; b < blocks_per_row; ++b) {
+                        const BlockQ4_0& blk = row_blocks[b];
+                        const float* xb = x + b * kDefaultBlockSize;
+                        float block_dot = 0.0f;
+                        for (std::size_t j = 0; j < kHalf; ++j) {
+                            const uint8_t packed = blk.quants[j];
+                            const int q_lo = static_cast<int>(packed & 0x0Fu) - 8;
+                            const int q_hi = static_cast<int>((packed >> 4) & 0x0Fu) - 8;
+                            block_dot += static_cast<float>(q_lo) * xb[j] +
+                                         static_cast<float>(q_hi) * xb[j + kHalf];
+                        }
+                        sum += block_dot * blk.scale;
+                    }
+                    out[r] = sum;
+                }
+            } else {
+                for (std::size_t r = 0; r < rows; ++r) {
+                    float sum = 0.0f;
+                    const std::size_t row_base = r * cols;
+                    for (std::size_t c = 0; c < cols; ++c) {
+                        const std::size_t flat = row_base + c;
+                        const BlockQ4_0& blk = blocks[flat / kDefaultBlockSize];
+                        const std::size_t j = flat % kDefaultBlockSize;
+                        const int q = (j < kHalf)
+                                          ? (static_cast<int>(blk.quants[j] & 0x0Fu) - 8)
+                                          : (static_cast<int>((blk.quants[j - kHalf] >> 4) & 0x0Fu) - 8);
+                        sum += static_cast<float>(q) * blk.scale * x[c];
+                    }
+                    out[r] = sum;
+                }
+            }
+            return;
+        }
+
         throw std::runtime_error("CpuScalarBackend::matvec: unsupported dtype for " + w.name);
     }
 
@@ -112,6 +154,27 @@ public:
                     const std::size_t flat = base + c;
                     const BlockQ8_0& blk = blocks[flat / kDefaultBlockSize];
                     out[c] = static_cast<float>(blk.quants[flat % kDefaultBlockSize]) * blk.scale;
+                }
+            }
+            return;
+        }
+
+        if (table.dtype == DType::Q4_0) {
+            constexpr std::size_t kHalf = kDefaultBlockSize / 2;
+            const BlockQ4_0* blocks = reinterpret_cast<const BlockQ4_0*>(table.data);
+            if (hidden % kDefaultBlockSize == 0) {
+                const std::size_t blocks_per_row = hidden / kDefaultBlockSize;
+                dequantize_q4_0(blocks + row * blocks_per_row, out, hidden);
+            } else {
+                const std::size_t base = row * hidden;
+                for (std::size_t c = 0; c < hidden; ++c) {
+                    const std::size_t flat = base + c;
+                    const BlockQ4_0& blk = blocks[flat / kDefaultBlockSize];
+                    const std::size_t j = flat % kDefaultBlockSize;
+                    const int q = (j < kHalf)
+                                      ? (static_cast<int>(blk.quants[j] & 0x0Fu) - 8)
+                                      : (static_cast<int>((blk.quants[j - kHalf] >> 4) & 0x0Fu) - 8);
+                    out[c] = static_cast<float>(q) * blk.scale;
                 }
             }
             return;

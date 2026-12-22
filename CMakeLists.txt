@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(ARKHOS_ENABLE_OPENMP "Enable OpenMP parallelism" ON)
+option(ARKHOS_ENABLE_AVX2 "Enable AVX2 + FMA SIMD instructions on x86_64" ON)
 option(ARKHOS_ENABLE_NATIVE_SIMD "Enable -march=native SIMD flags" OFF)
 option(ARKHOS_ENABLE_CUDA "Enable optional CUDA backend (Phase 6)" OFF)
 option(ARKHOS_BUILD_TESTS "Build C++ unit tests" ON)
@@ -15,6 +16,7 @@ add_library(arkhos_core STATIC
     engine/src/format.cpp
     engine/src/tokenizer.cpp
     engine/src/backend/cpu_scalar.cpp
+    engine/src/backend/cpu_simd.cpp
     engine/src/block_manager.cpp
     engine/src/sampler.cpp
     engine/src/model.cpp
@@ -30,10 +32,15 @@ target_compile_definitions(arkhos_core PUBLIC
 
 if(MSVC)
     target_compile_options(arkhos_core PRIVATE /W4)
+    if(ARKHOS_ENABLE_AVX2)
+        target_compile_options(arkhos_core PRIVATE /arch:AVX2)
+    endif()
 else()
     target_compile_options(arkhos_core PRIVATE -Wall -Wextra -Wpedantic)
     if(ARKHOS_ENABLE_NATIVE_SIMD)
         target_compile_options(arkhos_core PRIVATE -march=native)
+    elseif(ARKHOS_ENABLE_AVX2 AND (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i686"))
+        target_compile_options(arkhos_core PRIVATE -mavx2 -mfma)
     endif()
 endif()
 
@@ -94,4 +101,10 @@ if(ARKHOS_BUILD_TESTS)
     )
     target_link_libraries(test_paged_attention PRIVATE arkhos_core)
     add_test(NAME test_paged_attention COMMAND test_paged_attention)
+
+    add_executable(test_ops_simd
+        engine/tests/test_ops_simd.cpp
+    )
+    target_link_libraries(test_ops_simd PRIVATE arkhos_core)
+    add_test(NAME test_ops_simd COMMAND test_ops_simd)
 endif()

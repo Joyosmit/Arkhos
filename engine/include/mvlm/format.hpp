@@ -92,10 +92,17 @@ struct BlockQ8_0 {
 };
 static_assert(sizeof(BlockQ8_0) == 36, "BlockQ8_0 must be exactly 36 bytes");
 
+struct BlockQ4_0 {
+    float scale;
+    uint8_t quants[kDefaultBlockSize / 2];  // low nibble = [0..15], high nibble = [16..31], bias +8
+};
+static_assert(sizeof(BlockQ4_0) == 20, "BlockQ4_0 must be exactly 20 bytes");
+
 const char* dtype_name(uint32_t dtype) noexcept;
 
-// Dequantizes a contiguous array of Q8_0 blocks into float32 (exact logical num_elements).
+// Dequantizes a contiguous array of Q8_0 or Q4_0 blocks into float32 (exact logical num_elements).
 void dequantize_q8_0(const BlockQ8_0* blocks, float* out, std::size_t num_elements) noexcept;
+void dequantize_q4_0(const BlockQ4_0* blocks, float* out, std::size_t num_elements) noexcept;
 
 struct TensorView {
     std::string name;

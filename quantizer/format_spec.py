@@ -37,6 +37,7 @@ TOK_FLAG_BYTE_LEVEL_REGEX = 1 << 1
 
 DEFAULT_BLOCK_SIZE = 32
 Q8_0_BLOCK_BYTES = 4 + DEFAULT_BLOCK_SIZE  # float32 scale + 32 x int8
+Q4_0_BLOCK_BYTES = 4 + DEFAULT_BLOCK_SIZE // 2  # float32 scale + 16 x uint8 (32 x 4-bit nibbles)
 
 # Header: 256 bytes little-endian
 # magic(4s), version, vocab_size, hidden_size, num_layers, num_heads, num_kv_heads,

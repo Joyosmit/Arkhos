@@ -12,13 +12,14 @@ import numpy as np
 
 from quantizer.format_spec import (
     DTYPE_FP32,
+    DTYPE_Q4_0,
     DTYPE_Q8_0,
     HEADER_SIZE,
     TENSOR_ENTRY_SIZE,
     MvlmHeader,
     TensorEntry,
 )
-from quantizer.quantize import dequantize_q8_0, iter_safetensors_tensors
+from quantizer.quantize import dequantize_q4_0, dequantize_q8_0, iter_safetensors_tensors
 
 
 def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
@@ -69,6 +70,8 @@ def verify_quantized_model(
 
             if entry.dtype == DTYPE_Q8_0:
                 deq = dequantize_q8_0(raw, entry.num_elements, block_size=header.block_size)
+            elif entry.dtype == DTYPE_Q4_0:
+                deq = dequantize_q4_0(raw, entry.num_elements, block_size=header.block_size)
             elif entry.dtype == DTYPE_FP32:
                 deq = np.frombuffer(raw, dtype="<f4")
             else:
