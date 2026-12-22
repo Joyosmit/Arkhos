@@ -88,15 +88,37 @@ flowchart LR
 | `SmolLM2-135M-Instruct` (`Q4_0`) | **81.3 MB** | `cpu_scalar` | 15.80 | 18.42 | 1.55× |
 | `SmolLM2-135M-Instruct` (`Q4_0`) | **81.3 MB** | `cpu_simd_avx2` | **49.62** | **61.30** | **5.16×** |
 
-### 2. Live Concurrent HTTP/SSE Serving (`Qwen2.5-0.5B-Instruct` `Q4_0`, 298.1 MB, `benchmarks/bench_serve.py`)
-Served on `127.0.0.1:8080` with `--kv-cache-mb 64 --kv-block-size 16 --max-num-seqs 4` (170 KV blocks / 2,720 token slots in 64 MB RAM; min quantization cosine similarity `0.9896`):
+### 2. Side-by-Side Comparison: Arkhos vs. `llama.cpp` (`llama-server b13604`)
+Because **Ollama** wraps `llama.cpp` under the hood (and **vLLM** is Linux-only), we benchmarked **Arkhos** directly against the official portable **`llama.cpp b13604`** Windows x64 CPU server using the exact same `Q4_0` models, 4 threads, greedy decoding (`temperature=0.0`), and OpenAI `/v1/chat/completions` SSE streaming (`benchmarks/bench_compare.py`, run sequentially to avoid CPU/RAM contention).
 
-| Concurrency | Generated Tokens | Wall Time | Aggregate Throughput | Avg TTFT | Prefix Cache Hits | Preemptions |
-| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 1 | 24 | 7.67 s | 3.13 tok/s | 3865.7 ms | 0 | 0 |
-| 2 (shared system prompt) | 48 | 9.85 s | **4.87 tok/s (+56%)** | **2455.6 ms (-36%)** | **2** | 0 |
+#### `SmolLM2-135M-Instruct` (`Q4_0`, 48 output tokens, 4 threads)
+| Metric | **Arkhos (C++17 AVX2)** | **llama.cpp b13604** | Delta |
+| :--- | ---: | ---: | :--- |
+| **Model File Size** | **81.3 MB** (`.mvlm`) | 87.6 MB (`.gguf`) | **7% smaller** |
+| **Cold Startup (`/health`)** | **309 ms** | 1,111 ms | **3.60× faster** |
+| **Peak RSS Memory** | **157.9 MB** | 233.3 MB | **32% less RAM** |
+| **Single-Stream Decode (C1)** | **58.46 tok/s** | 125.68 tok/s | 47% of `llama.cpp` |
+| **Single-Stream TTFT (C1)** | 386.8 ms | **29.2 ms** | `llama.cpp` faster (batched prefill GEMM) |
+| **2× Concurrent Agg. (C2)** | 44.64 tok/s | **181.93 tok/s** | `llama.cpp` faster (batched GEMM + VNNI) |
 
-*(Note: Qwen2.5 uses a 151,936-token vocabulary, so its LM head alone accounts for ~28% of total parameters; smaller-vocab Llama/SmolLM models achieve proportionally higher tok/s per parameter.)*
+#### `Qwen2.5-0.5B-Instruct` (`Q4_0`, 32 output tokens, 4 threads)
+| Metric | **Arkhos (C++17 AVX2)** | **llama.cpp b13604** | Delta |
+| :--- | ---: | ---: | :--- |
+| **Model File Size** | **298.1 MB** (`.mvlm`) | 408.9 MB (`.gguf`) | **27% smaller** |
+| **Cold Startup (`/health`)** | **276 ms** | 1,284 ms | **4.65× faster** |
+| **Peak RSS Memory** | **390.1 MB** | 638.9 MB | **39% less RAM** |
+| **Single-Stream Decode (C1)** | **26.41 tok/s** | 41.99 tok/s | **63% of `llama.cpp`** |
+| **Single-Stream TTFT (C1)** | 715.0 ms | **70.7 ms** | `llama.cpp` faster (batched prefill GEMM) |
+| **2× Concurrent Agg. (C2)** | 14.69 tok/s | **46.00 tok/s** | `llama.cpp` faster (batched GEMM + VNNI) |
+
+#### Comparative Analysis
+- **Where Arkhos shines:** Zero-copy `mmap` with a flat 64-byte-aligned `.mvlm` directory delivers **3.6×–4.7× faster cold startup** (`~280–310 ms`) and **32%–39% lower Peak RSS**, while reaching **47%–63% of production `llama.cpp` single-stream decode speed** in a clean, readable ~2.5k-LOC C++17 codebase.
+- **Why `llama.cpp` leads on TTFT & concurrent throughput (and next optimization opportunities):**
+  1. **Batched GEMM vs. Token-by-Token GEMV:** Arkhos currently runs `forward_token_paged` one token at a time (reading weights from RAM once per token), whereas `llama.cpp` executes true batched **GEMM** across prompt tokens and concurrent decode slots.
+  2. **Integer VNNI Dot Products (`Q8_0 × Q4_0`):** `llama.cpp` dynamically quantizes activations to `Q8_0` and uses hardware `vpdpbusd` (AVX-512 VNNI), whereas Arkhos currently dequantizes `Q4_0` to `FP32` in AVX2 registers before FMA.
+  3. **Persistent Thread Pool vs. OpenMP:** `llama.cpp` uses a custom spin-wait thread pool instead of OpenMP fork/join barriers on small layers.
+
+*(Note: Qwen2.5's `.gguf` keeps its 151,936-token embedding/LM-head table at higher precision while Arkhos quantizes all 2D matrices to `Q4_0`, explaining the 298 MB vs 409 MB size difference.)*
 
 ---
 
@@ -205,5 +227,5 @@ Invoke-RestMethod http://127.0.0.1:8080/metrics
 ├── tests/
 │   ├── unit/                   # Python 3.13 unit tests
 │   └── e2e/                    # Cross-language E2E tests (Phases 0–5)
-└── benchmarks/                 # Kernel throughput (bench_kernels.py) & concurrent server load test (bench_serve.py)
+└── benchmarks/                 # Kernel (bench_kernels.py), load (bench_serve.py), and llama.cpp comparison (bench_compare.py)
 ```

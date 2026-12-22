@@ -21,6 +21,7 @@ out/
 
 # Models & quantized weights (never commit large binaries)
 models/
+tools/
 *.mvlm
 *.safetensors
 *.bin
